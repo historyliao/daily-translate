@@ -324,7 +324,7 @@ function renderTargetLanguage() {
 function renderTranslationMode() {
   translationModeInput.value = translationMode;
   translationModeHelp.textContent = translationModeAvailable
-    ? "新页面默认使用划词工具；整页翻译在当前页面持续运行，可在页面右下角面板取消。"
+    ? "新页面默认使用划词工具；整页翻译在当前页面持续运行，可在页面右下角面板切换原文/译文或取消。"
     : "当前页面不支持翻译，请打开普通 HTTP/HTTPS 网页后再选择模式。";
 }
 

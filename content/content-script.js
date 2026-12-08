@@ -41,6 +41,7 @@
   let pageTranslationObserver = null;
   let pageTranslationProcessing = false;
   let pageTranslationPaused = false;
+  let pageTranslationView = "translation";
   let pageTranslationFeedback = null;
   let pageTranslationHighlightFrame = null;
   let pageTranslationHighlightedRecords = [];
@@ -357,6 +358,7 @@
 
     pageTranslationEnabled = true;
     pageTranslationPaused = false;
+    pageTranslationView = "translation";
     pageTranslationSessionId += 1;
     pageTranslationItemId = 0;
     closeOverlay();
@@ -405,19 +407,93 @@
     for (const [node, record] of pageTranslationRecords) {
       if (
         node.isConnected &&
-        typeof record.translatedValue === "string" &&
-        node.nodeValue === record.translatedValue
+        node.nodeValue !== record.originalValue &&
+        node.nodeValue === getPageTranslationDisplayedValue(record)
       ) {
         node.nodeValue = record.originalValue;
       }
     }
     pageTranslationRecords.clear();
+    pageTranslationView = "translation";
     removePageTranslationFeedback();
   }
 
   function cancelPageTranslation() {
     translationMode = defaultTranslationMode;
     stopPageTranslation();
+  }
+
+  function getPageTranslationDisplayedValue(record, view = pageTranslationView) {
+    const hasTranslation = typeof record.translatedValue === "string" &&
+      (record.status === "translated" || record.status === "translating");
+    return view === "translation" && hasTranslation
+      ? record.translatedValue
+      : record.originalValue;
+  }
+
+  function setPageTranslationView(view) {
+    const nextView = view === "original" ? "original" : "translation";
+    if (!pageTranslationEnabled || nextView === pageTranslationView) {
+      return;
+    }
+
+    const anchor = capturePageTranslationScrollAnchor();
+    const previousView = pageTranslationView;
+    pageTranslationView = nextView;
+    for (const [node, record] of pageTranslationRecords) {
+      if (
+        !node.isConnected ||
+        node.nodeValue !== getPageTranslationDisplayedValue(record, previousView)
+      ) {
+        continue;
+      }
+      const nextValue = getPageTranslationDisplayedValue(record, nextView);
+      if (node.nodeValue !== nextValue) {
+        node.nodeValue = nextValue;
+      }
+    }
+    syncPageTranslationViewControl();
+    announcePageTranslationView();
+    updatePageTranslationHighlights();
+    restorePageTranslationScrollAnchor(anchor);
+  }
+
+  function capturePageTranslationScrollAnchor() {
+    const viewportTop = 8;
+    let anchor = null;
+    const seen = new Set();
+    for (const record of pageTranslationRecords.values()) {
+      const element = record.paragraphRoot;
+      if (!element?.isConnected || seen.has(element)) {
+        continue;
+      }
+      seen.add(element);
+      const rect = element.getBoundingClientRect();
+      if (rect.bottom <= 0 || rect.top >= window.innerHeight) {
+        continue;
+      }
+      const style = getComputedStyle(element);
+      if (style.position === "fixed" || style.position === "sticky") {
+        continue;
+      }
+      const distance = Math.abs(rect.top - viewportTop);
+      if (!anchor || distance < anchor.distance) {
+        anchor = { element, top: rect.top, distance };
+      }
+    }
+    return anchor;
+  }
+
+  function restorePageTranslationScrollAnchor(anchor) {
+    if (!anchor || !anchor.element.isConnected) {
+      return;
+    }
+    const top = anchor.element.getBoundingClientRect().top;
+    const delta = top - anchor.top;
+    if (Math.abs(delta) < 1) {
+      return;
+    }
+    window.scrollBy({ top: delta, left: 0, behavior: "instant" });
   }
 
   function handleViewportChange() {
@@ -611,10 +687,7 @@
     for (const mutation of mutations) {
       if (mutation.type === "characterData") {
         const record = pageTranslationRecords.get(mutation.target);
-        if (record && (
-          mutation.target.nodeValue === record.translatedValue ||
-          (record.status !== "translated" && mutation.target.nodeValue === record.originalValue)
-        )) {
+        if (record && mutation.target.nodeValue === getPageTranslationDisplayedValue(record)) {
           continue;
         }
         pageTranslationRecords.delete(mutation.target);
@@ -685,7 +758,7 @@
       const failedText = failedCount > 0 ? ` · 失败 ${failedCount} 段` : "";
       showPageTranslationFeedback(
         "translating",
-        `正在翻译整个页面 · ${batchStatus} · 待处理 ${pageTranslationQueue.length} 段 · 已显示 ${translatedCount}/${totalCount} 段${failedText}`,
+        `正在翻译整个页面 · ${batchStatus} · 待处理 ${pageTranslationQueue.length} 段 · 已翻译 ${translatedCount}/${totalCount} 段${failedText}`,
         Array.from(activeRecords)
       );
     };
@@ -835,7 +908,7 @@
           }
           if (
             pageTranslationRecords.get(record.node) === record &&
-            record.node.nodeValue === record.translatedValue
+            record.node.nodeValue === getPageTranslationDisplayedValue(record)
           ) {
             record.status = "translating";
             record.node.nodeValue = record.originalValue;
@@ -980,11 +1053,10 @@
 
     const records = batch.filter((record) => translations.has(record.id));
     for (const record of records) {
-      const wasTranslated = record.status === "translated";
       if (
         pageTranslationRecords.get(record.node) !== record ||
         !record.node.isConnected ||
-        record.node.nodeValue !== (wasTranslated ? record.translatedValue : record.originalValue)
+        record.node.nodeValue !== getPageTranslationDisplayedValue(record)
       ) {
         throw new Error("PAGE_CONTENT_CHANGED");
       }
@@ -996,7 +1068,7 @@
       const textStart = record.originalValue.indexOf(record.sourceText);
       record.translatedValue = `${record.originalValue.slice(0, textStart)}${translations.get(record.id)}${record.originalValue.slice(textStart + record.sourceText.length)}`;
       record.status = "translated";
-      record.node.nodeValue = record.translatedValue;
+      record.node.nodeValue = getPageTranslationDisplayedValue(record);
       translatedCount += wasTranslated ? 0 : 1;
     }
     return translatedCount;
@@ -1069,8 +1141,9 @@
           right: 16px;
           bottom: 16px;
           display: flex;
-          align-items: center;
-          gap: 9px;
+          align-items: stretch;
+          flex-direction: column;
+          gap: 8px;
           max-width: min(380px, calc(100vw - 32px));
           padding: 10px 12px;
           border: 1px solid rgba(147, 197, 253, 0.8);
@@ -1081,6 +1154,19 @@
           font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
           backdrop-filter: blur(8px);
           pointer-events: auto;
+        }
+        .feedback-status {
+          display: flex;
+          align-items: center;
+          gap: 9px;
+          min-width: 0;
+        }
+        .feedback-actions {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          flex-wrap: wrap;
         }
         .feedback[data-state="completed"] {
           border-color: rgba(134, 239, 172, 0.8);
@@ -1111,8 +1197,53 @@
           min-width: 0;
           flex: 1;
         }
+        .view-toggle {
+          display: inline-flex;
+          flex: 0 0 auto;
+          padding: 2px;
+          border-radius: 7px;
+          background: rgba(148, 163, 184, 0.18);
+        }
+        .view-control {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          min-width: 0;
+        }
+        .view-label {
+          flex: 0 0 auto;
+          font-size: 12px;
+          opacity: 0.72;
+        }
+        .view-button {
+          min-width: 38px;
+          padding: 3px 8px;
+          border: 0;
+          border-radius: 5px;
+          background: transparent;
+          color: inherit;
+          cursor: pointer;
+          font: inherit;
+          font-size: 12px;
+          line-height: 1.4;
+          opacity: 0.72;
+        }
+        .view-button[aria-pressed="true"] {
+          background: rgba(255, 255, 255, 0.82);
+          font-weight: 650;
+          opacity: 1;
+        }
+        .view-button:hover, .view-button:focus-visible {
+          outline: none;
+          opacity: 1;
+        }
+        .view-button:focus-visible {
+          outline: 2px solid currentColor;
+          outline-offset: 1px;
+        }
         .cancel-button {
           flex: 0 0 auto;
+          margin-left: auto;
           padding: 4px 9px;
           border: 1px solid currentColor;
           border-radius: 6px;
@@ -1128,6 +1259,14 @@
           outline: none;
           background: rgba(255, 255, 255, 0.55);
           opacity: 1;
+        }
+        .view-announcement {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip-path: inset(50%);
+          white-space: nowrap;
         }
         @keyframes translator-feedback-spin {
           to { transform: rotate(360deg); }
@@ -1156,6 +1295,12 @@
             background: rgba(127, 29, 29, 0.96);
             color: #fecaca;
           }
+          .view-toggle {
+            background: rgba(255, 255, 255, 0.08);
+          }
+          .view-button[aria-pressed="true"] {
+            background: rgba(255, 255, 255, 0.16);
+          }
           .cancel-button:hover, .cancel-button:focus-visible {
             background: rgba(148, 163, 184, 0.18);
           }
@@ -1166,11 +1311,23 @@
         }
       </style>
       <div class="highlights" aria-hidden="true"></div>
-      <div class="feedback" role="status" aria-live="polite">
-        <span class="spinner" aria-hidden="true"></span>
-        <span class="status-icon" aria-hidden="true" hidden></span>
-        <span class="status-text"></span>
-        <button class="cancel-button" type="button" title="停止整页翻译并恢复原文">取消翻译</button>
+      <div class="feedback">
+        <div class="feedback-status" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <span class="status-icon" aria-hidden="true" hidden></span>
+          <span class="status-text"></span>
+        </div>
+        <div class="feedback-actions">
+          <div class="view-control">
+            <span class="view-label" aria-hidden="true">显示</span>
+            <div class="view-toggle" role="group" aria-label="切换显示原文或译文">
+              <button class="view-button" type="button" data-page-translation-view="original" aria-pressed="false">原文</button>
+              <button class="view-button" type="button" data-page-translation-view="translation" aria-pressed="true">译文</button>
+            </div>
+          </div>
+          <button class="cancel-button" type="button" title="停止整页翻译并恢复原文">取消翻译</button>
+        </div>
+        <span class="view-announcement" role="status" aria-live="polite"></span>
       </div>
     `;
       pageTranslationFeedback = {
@@ -1180,8 +1337,15 @@
         spinner: root.querySelector(".spinner"),
         icon: root.querySelector(".status-icon"),
         text: root.querySelector(".status-text"),
+        viewButtons: root.querySelectorAll(".view-button"),
+        viewAnnouncement: root.querySelector(".view-announcement"),
         cancelButton: root.querySelector(".cancel-button")
       };
+      for (const button of pageTranslationFeedback.viewButtons) {
+        button.addEventListener("click", () => {
+          setPageTranslationView(button.dataset.pageTranslationView);
+        });
+      }
       pageTranslationFeedback.cancelButton.addEventListener("click", cancelPageTranslation);
       document.documentElement.appendChild(host);
     }
@@ -1191,7 +1355,29 @@
     pageTranslationFeedback.icon.hidden = state === "translating";
     pageTranslationFeedback.icon.textContent = state === "completed" ? "✓" : "!";
     pageTranslationFeedback.text.textContent = message;
+    syncPageTranslationViewControl();
     updatePageTranslationHighlights();
+  }
+
+  function syncPageTranslationViewControl() {
+    if (!pageTranslationFeedback) {
+      return;
+    }
+    for (const button of pageTranslationFeedback.viewButtons) {
+      button.setAttribute(
+        "aria-pressed",
+        String(button.dataset.pageTranslationView === pageTranslationView)
+      );
+    }
+  }
+
+  function announcePageTranslationView() {
+    if (!pageTranslationFeedback) {
+      return;
+    }
+    pageTranslationFeedback.viewAnnouncement.textContent = `当前显示${
+      pageTranslationView === "original" ? "原文" : "译文"
+    }`;
   }
 
   function updatePageTranslationHighlights() {
