@@ -34,11 +34,7 @@
   let conversation = null;
   let overlayPosition = null;
   let translationPlacement = null;
-  let isActiveTranslationTab = false;
-  let activeTranslationStateVersion = 0;
-  let pageTranslationDocumentUrl = getPageTranslationDocumentUrl(location.href);
   let pageTranslationEnabled = false;
-  let pageTranslationSuspended = false;
   let pageTranslationSessionId = 0;
   let pageTranslationItemId = 0;
   let pageTranslationScanTimer = null;
@@ -356,12 +352,10 @@
 
   function startPageTranslation() {
     if (pageTranslationEnabled) {
-      resumePageTranslation();
       return;
     }
 
     pageTranslationEnabled = true;
-    pageTranslationSuspended = false;
     pageTranslationPaused = false;
     pageTranslationSessionId += 1;
     pageTranslationItemId = 0;
@@ -394,7 +388,6 @@
     }
 
     pageTranslationEnabled = false;
-    pageTranslationSuspended = false;
     pageTranslationPaused = false;
     pageTranslationSessionId += 1;
     pageTranslationProcessing = false;
@@ -422,53 +415,9 @@
     removePageTranslationFeedback();
   }
 
-  function pausePageTranslation() {
-    if (!pageTranslationEnabled || pageTranslationSuspended) {
-      return;
-    }
-
-    pageTranslationSuspended = true;
-    pageTranslationSessionId += 1;
-    pageTranslationProcessing = false;
-    clearTimeout(pageTranslationScanTimer);
-    pageTranslationScanTimer = null;
-    for (const cancelRequest of Array.from(pageTranslationRequests.values())) {
-      cancelRequest();
-    }
-    const queuedRecords = new Set(pageTranslationQueue);
-    const interruptedRecords = [];
-    for (const record of pageTranslationRecords.values()) {
-      if (record.status !== "translating") {
-        continue;
-      }
-      record.status = "waiting";
-      if (!queuedRecords.has(record)) {
-        interruptedRecords.push(record);
-      }
-    }
-    pageTranslationQueue.unshift(...interruptedRecords);
-    removePageTranslationFeedback();
-  }
-
-  function resumePageTranslation() {
-    if (!pageTranslationEnabled || !pageTranslationSuspended || !isActiveTranslationTab) {
-      return;
-    }
-
-    pageTranslationSuspended = false;
-    pageTranslationSessionId += 1;
-    clearTimeout(pageTranslationScanTimer);
-    pageTranslationScanTimer = null;
-    if (pageTranslationChangedRoots.size > 0) {
-      flushPageTranslationChanges();
-    } else {
-      scanPageTranslationSubtree(document.body || document.documentElement);
-      if (pageTranslationQueue.length > 0) {
-        processPageTranslationQueue();
-      } else {
-        showPageTranslationIdleState();
-      }
-    }
+  function cancelPageTranslation() {
+    translationMode = defaultTranslationMode;
+    stopPageTranslation();
   }
 
   function handleViewportChange() {
@@ -524,7 +473,7 @@
 
   function flushPageTranslationChanges() {
     pageTranslationScanTimer = null;
-    if (pageTranslationSuspended || !isActiveTranslationTab) {
+    if (!pageTranslationEnabled) {
       return;
     }
     const roots = new Set(pageTranslationChangedRoots);
@@ -681,10 +630,7 @@
         pageTranslationChangedRoots.add(mutation.target);
       }
     }
-    if (
-      !pageTranslationSuspended && isActiveTranslationTab &&
-      pageTranslationChangedRoots.size > 0 && pageTranslationScanTimer === null
-    ) {
+    if (pageTranslationChangedRoots.size > 0 && pageTranslationScanTimer === null) {
       pageTranslationScanTimer = setTimeout(flushPageTranslationChanges, pageTranslationScanDelay);
     }
   }
@@ -719,8 +665,7 @@
 
   async function processPageTranslationQueue() {
     if (
-      pageTranslationProcessing || !pageTranslationEnabled || pageTranslationSuspended ||
-      !isActiveTranslationTab || pageTranslationPaused
+      pageTranslationProcessing || !pageTranslationEnabled || pageTranslationPaused
     ) {
       return;
     }
@@ -747,8 +692,7 @@
 
     const processBatches = async () => {
       while (
-        pageTranslationEnabled && !pageTranslationSuspended &&
-        isActiveTranslationTab && !pageTranslationPaused &&
+        pageTranslationEnabled && !pageTranslationPaused &&
         sessionId === pageTranslationSessionId
       ) {
         const batch = takePageTranslationBatch();
@@ -779,8 +723,7 @@
         try {
           const translations = await requestPageTranslationBatch(batch, sessionId, (count, status) => {
             if (
-              !pageTranslationEnabled || pageTranslationSuspended ||
-              !isActiveTranslationTab || sessionId !== pageTranslationSessionId
+              !pageTranslationEnabled || sessionId !== pageTranslationSessionId
             ) {
               return;
             }
@@ -798,8 +741,7 @@
             showProgress();
           });
           if (
-            !pageTranslationEnabled || pageTranslationSuspended ||
-            !isActiveTranslationTab || sessionId !== pageTranslationSessionId
+            !pageTranslationEnabled || sessionId !== pageTranslationSessionId
           ) {
             return;
           }
@@ -808,8 +750,7 @@
           }
         } catch (error) {
           if (
-            !pageTranslationEnabled || pageTranslationSuspended ||
-            !isActiveTranslationTab || sessionId !== pageTranslationSessionId
+            !pageTranslationEnabled || sessionId !== pageTranslationSessionId
           ) {
             return;
           }
@@ -826,8 +767,7 @@
             activeRecords.delete(record);
           }
           if (
-            pageTranslationEnabled && !pageTranslationSuspended &&
-            isActiveTranslationTab && !pageTranslationPaused &&
+            pageTranslationEnabled && !pageTranslationPaused &&
             sessionId === pageTranslationSessionId &&
             (activeRecords.size > 0 || pageTranslationQueue.length > 0)
           ) {
@@ -1131,7 +1071,7 @@
           display: flex;
           align-items: center;
           gap: 9px;
-          max-width: min(320px, calc(100vw - 32px));
+          max-width: min(380px, calc(100vw - 32px));
           padding: 10px 12px;
           border: 1px solid rgba(147, 197, 253, 0.8);
           border-radius: 10px;
@@ -1140,6 +1080,7 @@
           box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
           font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
           backdrop-filter: blur(8px);
+          pointer-events: auto;
         }
         .feedback[data-state="completed"] {
           border-color: rgba(134, 239, 172, 0.8);
@@ -1165,6 +1106,28 @@
           flex: 0 0 auto;
           text-align: center;
           font-weight: 700;
+        }
+        .status-text {
+          min-width: 0;
+          flex: 1;
+        }
+        .cancel-button {
+          flex: 0 0 auto;
+          padding: 4px 9px;
+          border: 1px solid currentColor;
+          border-radius: 6px;
+          background: transparent;
+          color: inherit;
+          cursor: pointer;
+          font: inherit;
+          font-size: 12px;
+          line-height: 1.4;
+          opacity: 0.75;
+        }
+        .cancel-button:hover, .cancel-button:focus-visible {
+          outline: none;
+          background: rgba(255, 255, 255, 0.55);
+          opacity: 1;
         }
         @keyframes translator-feedback-spin {
           to { transform: rotate(360deg); }
@@ -1193,6 +1156,9 @@
             background: rgba(127, 29, 29, 0.96);
             color: #fecaca;
           }
+          .cancel-button:hover, .cancel-button:focus-visible {
+            background: rgba(148, 163, 184, 0.18);
+          }
         }
         @media (prefers-reduced-motion: reduce) {
           .highlight,
@@ -1204,6 +1170,7 @@
         <span class="spinner" aria-hidden="true"></span>
         <span class="status-icon" aria-hidden="true" hidden></span>
         <span class="status-text"></span>
+        <button class="cancel-button" type="button" title="停止整页翻译并恢复原文">取消翻译</button>
       </div>
     `;
       pageTranslationFeedback = {
@@ -1212,8 +1179,10 @@
         panel: root.querySelector(".feedback"),
         spinner: root.querySelector(".spinner"),
         icon: root.querySelector(".status-icon"),
-        text: root.querySelector(".status-text")
+        text: root.querySelector(".status-text"),
+        cancelButton: root.querySelector(".cancel-button")
       };
+      pageTranslationFeedback.cancelButton.addEventListener("click", cancelPageTranslation);
       document.documentElement.appendChild(host);
     }
 
@@ -2124,22 +2093,6 @@
       sendResponse({ mode: translationMode });
       return false;
     }
-    if (message?.type === "tab-url-changed") {
-      const nextPageUrl = getPageTranslationDocumentUrl(message.url);
-      if (nextPageUrl !== pageTranslationDocumentUrl) {
-        pageTranslationDocumentUrl = nextPageUrl;
-        translationMode = defaultTranslationMode;
-        stopPageTranslation();
-        closeOverlay();
-      }
-      return false;
-    }
-    if (message?.type !== "active-tab-translation") {
-      return false;
-    }
-    activeTranslationStateVersion += 1;
-    isActiveTranslationTab = message.active === true;
-    syncTranslationBehavior();
     return false;
   }
 
@@ -2167,22 +2120,12 @@
   }
 
   async function loadTranslationSettings() {
-    const stateVersion = activeTranslationStateVersion;
     try {
-      const [settings, tabState] = await Promise.all([
-        chrome.storage.local.get("translationEnabled"),
-        chrome.runtime.sendMessage({ type: "get-active-tab-translation-state" })
-      ]);
+      const settings = await chrome.storage.local.get("translationEnabled");
       translationEnabled = settings.translationEnabled !== false;
-      if (stateVersion === activeTranslationStateVersion) {
-        isActiveTranslationTab = tabState?.active === true;
-      }
       syncTranslationBehavior();
     } catch (error) {
       translationEnabled = true;
-      if (stateVersion === activeTranslationStateVersion) {
-        isActiveTranslationTab = false;
-      }
       console.error("Failed to read translation status", error);
       reportRuntimeLog("translation_state_read_failed");
     }
@@ -2194,11 +2137,7 @@
       stopPageTranslation();
     } else if (translationMode === "page") {
       closeOverlay();
-      if (isActiveTranslationTab) {
-        startPageTranslation();
-      } else {
-        pausePageTranslation();
-      }
+      startPageTranslation();
     } else {
       stopPageTranslation();
     }
@@ -2206,11 +2145,6 @@
 
   function getTranslationMode(value) {
     return value === "page" ? value : defaultTranslationMode;
-  }
-
-  function getPageTranslationDocumentUrl(value) {
-    const url = new URL(value);
-    return `${url.origin}${url.pathname}${url.search}`;
   }
 
   function reportRuntimeLog(event) {

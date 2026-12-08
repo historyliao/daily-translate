@@ -101,13 +101,9 @@ const EXTERNAL_LOG_EVENTS = new Set([
   "translation_state_write_failed"
 ]);
 let storageMutationQueue = Promise.resolve();
-let activeTabSyncVersion = 0;
 
 chrome.runtime.onInstalled.addListener(refreshActionState);
 chrome.runtime.onStartup.addListener(refreshActionState);
-chrome.tabs.onActivated.addListener(syncActiveTabTranslation);
-chrome.tabs.onUpdated.addListener(handleTabUpdated);
-chrome.windows.onFocusChanged.addListener(syncActiveTabTranslation);
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (
     areaName === "local" &&
@@ -117,22 +113,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message) {
     return false;
-  }
-
-  if (message.type === "get-active-tab-translation-state") {
-    const senderTabId = sender.tab?.id;
-    getActiveTabId()
-      .then((activeTabId) => sendResponse({
-        active: Number.isInteger(senderTabId) && senderTabId === activeTabId
-      }))
-      .catch((error) => {
-        console.error("Failed to read active translation tab", error);
-        sendResponse({ active: false });
-      });
-    return true;
   }
 
   if (message.type === "get-provider-catalog") {
@@ -1159,42 +1142,6 @@ async function sendMessageToActiveTab(translationMessage) {
     throw new Error("ACTIVE_TAB_UNAVAILABLE");
   }
   return chrome.tabs.sendMessage(activeTabId, translationMessage);
-}
-
-function handleTabUpdated(tabId, changeInfo) {
-  if (typeof changeInfo.url !== "string") {
-    return;
-  }
-  chrome.tabs.sendMessage(tabId, {
-    type: "tab-url-changed",
-    url: changeInfo.url
-  }).catch(() => {});
-}
-
-async function syncActiveTabTranslation() {
-  const syncVersion = ++activeTabSyncVersion;
-  try {
-    const activeTabId = await getActiveTabId();
-    const tabs = await chrome.tabs.query({
-      url: ["http://*/*", "https://*/*"]
-    });
-    if (syncVersion !== activeTabSyncVersion) {
-      return;
-    }
-    const inactiveTabs = tabs.filter((tab) => Number.isInteger(tab.id) && tab.id !== activeTabId);
-    await Promise.allSettled(inactiveTabs.map((tab) => chrome.tabs.sendMessage(tab.id, {
-      type: "active-tab-translation",
-      active: false
-    })));
-    if (syncVersion === activeTabSyncVersion && Number.isInteger(activeTabId)) {
-      await chrome.tabs.sendMessage(activeTabId, {
-        type: "active-tab-translation",
-        active: true
-      }).catch(() => {});
-    }
-  } catch (error) {
-    console.error("Failed to sync active translation tab", error);
-  }
 }
 
 async function restoreContentScripts() {

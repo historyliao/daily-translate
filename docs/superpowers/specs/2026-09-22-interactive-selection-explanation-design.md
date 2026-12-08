@@ -95,7 +95,7 @@ Content Script 保存当前选区、页面上下文和可见的用户/助手消�
 - 移除控制面板中的 `explain` 选项。
 - Content Script、Popup 和 Service Worker 读取到已有 `explain` 页面状态时，将其归一化为 `selection`。
 - 新页面仍默认使用 `selection`。
-- `page` 的启停、活动标签页限制、失败暂停和原文恢复行为不变。
+- `page` 的启停、失败暂停和原文恢复行为不变。
 
 这是一次交互变化：选择文字不再自动翻译，必须在操作条明确选择动作。
 
