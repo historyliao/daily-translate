@@ -35,6 +35,7 @@ const translationEnabledInput = document.querySelector("#translation-enabled");
 const translationStatus = document.querySelector("#translation-status");
 const translationModeInput = document.querySelector("#translation-mode");
 const translationModeHelp = document.querySelector("#translation-mode-help");
+const floatingPanelEnabledInput = document.querySelector("#floating-panel-enabled");
 const targetLanguageInput = document.querySelector("#target-language");
 const openOptionsButton = document.querySelector("#open-options");
 const resetTokenUsageButton = document.querySelector("#reset-token-usage");
@@ -57,6 +58,7 @@ const logsEmpty = document.querySelector("#logs-empty");
 let translationEnabled = true;
 let translationMode = DEFAULT_TRANSLATION_MODE;
 let translationModeAvailable = false;
+let floatingPanelEnabled = true;
 let targetLanguage = DEFAULT_TARGET_LANGUAGE;
 let tokenUsage = null;
 let latencyMetrics = null;
@@ -119,6 +121,26 @@ translationModeInput.addEventListener("change", async () => {
     errorMessage.textContent = "无法保存工作模式，请重试";
   } finally {
     translationModeInput.disabled = !translationEnabled || !translationModeAvailable;
+  }
+});
+
+floatingPanelEnabledInput.addEventListener("change", async () => {
+  const previousFloatingPanelEnabled = floatingPanelEnabled;
+  const nextFloatingPanelEnabled = floatingPanelEnabledInput.checked;
+  floatingPanelEnabledInput.disabled = true;
+  errorMessage.textContent = "";
+
+  try {
+    await chrome.storage.local.set({ floatingPanelEnabled: nextFloatingPanelEnabled });
+    floatingPanelEnabled = nextFloatingPanelEnabled;
+  } catch (error) {
+    console.error("Failed to save floating panel setting", error);
+    reportRuntimeLog("settings_write_failed");
+    floatingPanelEnabled = previousFloatingPanelEnabled;
+    floatingPanelEnabledInput.checked = previousFloatingPanelEnabled;
+    errorMessage.textContent = "无法保存浮窗设置，请重试";
+  } finally {
+    floatingPanelEnabledInput.disabled = false;
   }
 });
 
@@ -241,6 +263,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     renderTranslationState();
     translationModeInput.disabled = !translationEnabled || !translationModeAvailable;
   }
+  if (changes.floatingPanelEnabled) {
+    floatingPanelEnabled = changes.floatingPanelEnabled.newValue !== false;
+    renderFloatingPanelEnabled();
+  }
   if (changes.targetLanguage) {
     targetLanguage = getTargetLanguage(changes.targetLanguage.newValue);
     renderTargetLanguage();
@@ -266,6 +292,7 @@ async function loadPopupData() {
     const [settings, modeResponse] = await Promise.all([
       chrome.storage.local.get([
         "translationEnabled",
+        "floatingPanelEnabled",
         "targetLanguage",
         "tokenUsage",
         "latencyMetrics",
@@ -279,6 +306,7 @@ async function loadPopupData() {
     translationMode = translationModeAvailable
       ? getTranslationMode(modeResponse.mode)
       : DEFAULT_TRANSLATION_MODE;
+    floatingPanelEnabled = settings.floatingPanelEnabled !== false;
     targetLanguage = getTargetLanguage(settings.targetLanguage);
     tokenUsage = settings.tokenUsage || null;
     latencyMetrics = settings.latencyMetrics || null;
@@ -290,12 +318,14 @@ async function loadPopupData() {
   }
   renderTranslationState();
   renderTranslationMode();
+  renderFloatingPanelEnabled();
   renderTargetLanguage();
   renderTokenUsage();
   renderLatencyMetrics();
   renderLogs();
   translationEnabledInput.disabled = false;
   translationModeInput.disabled = !translationEnabled || !translationModeAvailable;
+  floatingPanelEnabledInput.disabled = false;
   targetLanguageInput.disabled = false;
 }
 
@@ -315,6 +345,10 @@ function renderTranslationState() {
   translationEnabledInput.checked = translationEnabled;
   translationStatus.textContent = translationEnabled ? "已开启" : "已关闭";
   translationStatus.className = `translation-status ${translationEnabled ? "enabled" : "disabled"}`;
+}
+
+function renderFloatingPanelEnabled() {
+  floatingPanelEnabledInput.checked = floatingPanelEnabled;
 }
 
 function renderTargetLanguage() {
