@@ -3,15 +3,27 @@
   const overlayAttribute = "data-english-to-chinese-translator";
   const floatingPanelAttribute = "data-english-to-chinese-translator-mode-float";
   const floatingPanelToastAttribute = "data-english-to-chinese-translator-mode-toast";
-  const pageTranslationExcludedSelector = "script, style, noscript, input, textarea, select, option, code, pre, kbd, samp, svg, canvas, iframe";
+  const contentScriptMarkerAttribute = "data-daily-translate-content-script";
+  const pageTranslationExcludedSelector = "script, style, noscript, input, textarea, select, option, code, kbd, samp, svg, canvas, iframe";
   const pageTranslationScanDelay = 300;
   const fullPageParagraphMaxItems = 128;
   const fullPageParagraphMaxCharacters = 12000;
+  const pageTranslationRequestMaxUnits = 40;
+  const pageTranslationChunkRampCharacters = [1500, 3000, 6000, 12000, 16000];
+  const pageTranslationSegmentThreshold = 1200;
+  const pageTranslationMultiFragmentSplitThreshold = 3000;
+  const pageTranslationSegmentTarget = 900;
+  const pageTranslationSegmentMax = 1300;
   const explanationContextMaxCharacters = 1200;
   const explanationTitleMaxCharacters = 200;
+  const englishWordPattern = /^[A-Za-z]+(?:['’\-][A-Za-z]+)*$/;
+  const phoneticMaxCharacters = 240;
   const defaultTranslationMode = "selection";
   const defaultFloatingPanelOffset = 0.4;
   const instanceId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const instancePrefix = `${chrome.runtime?.id || "unknown"}:`;
+  const instanceKey = `${instancePrefix}${instanceId}`;
+  setContentScriptMarker();
   let active = true;
   let overlayHost = null;
   let shadowRoot = null;
@@ -19,6 +31,7 @@
   let brandIcon = null;
   let translationTitle = null;
   let loadingIndicator = null;
+  let translationPhoneticElement = null;
   let translationText = null;
   let interruptionMessage = null;
   let overlayView = null;
@@ -32,6 +45,7 @@
   let anchorRange = null;
   let translationPort = null;
   let translationContent = "";
+  let translationPhonetic = "";
   let translationEnabled;
   let translationMode = defaultTranslationMode;
   let conversation = null;
@@ -45,6 +59,8 @@
   let pageTranslationProcessing = false;
   let pageTranslationPaused = false;
   let pageTranslationView = "translation";
+  let pageTranslationPriorParagraphs = [];
+  let pageTranslationContextUrl = location.href;
   let pageTranslationHighlights = null;
   let pageTranslationStatus = null;
   let pageTranslationCompletionAnnounced = false;
@@ -68,10 +84,11 @@
   let floatingPanelAutoExpanded = false;
   let floatingPanelToastHost = null;
   let floatingPanelToastTimer = null;
+  let floatingPanelEnsureTimers = [];
   const staleOverlayObserver = new MutationObserver(handleOverlayMutations);
 
   document.addEventListener(activationEventName, handleContentScriptActivate, true);
-  document.dispatchEvent(new CustomEvent(activationEventName, { detail: instanceId }));
+  document.dispatchEvent(new CustomEvent(activationEventName, { detail: instanceKey }));
   removeStaleOverlayHosts();
   staleOverlayObserver.observe(document.documentElement, { childList: true });
   document.addEventListener("mousedown", handleMouseDown, true);
@@ -79,6 +96,7 @@
   document.addEventListener("keydown", handleKeyDown, true);
   window.addEventListener("scroll", handleViewportChange, true);
   window.addEventListener("resize", handleViewportChange);
+  window.addEventListener("pageshow", handlePageShow);
   window.addEventListener("pagehide", handlePageHide);
   chrome.runtime.onMessage.addListener(handleRuntimeMessage);
   chrome.storage.onChanged.addListener(handleStorageChange);
@@ -152,6 +170,7 @@
 
   function startSelectionTranslation(text) {
     translationContent = "";
+    translationPhonetic = "";
     const currentRequestId = ++requestId;
     showOverlay("翻译中…");
 
@@ -178,6 +197,14 @@
       if (message?.type === "chunk" && typeof message.content === "string") {
         translationContent += message.content;
         showOverlay(translationContent);
+      } else if (
+        message?.type === "phonetic" &&
+        typeof message.content === "string" &&
+        isEnglishWord(text)
+      ) {
+        translationPhonetic = message.content.trim().slice(0, phoneticMaxCharacters);
+        updateTranslationPhonetic(translationCard?.dataset.state !== "error");
+        repositionOverlay();
       } else if (message?.type === "done") {
         translationPort = null;
         disconnectPort(port);
@@ -215,6 +242,16 @@
       disconnectPort(port);
       showTranslationError("翻译服务请求失败，请重新加载插件和当前页面");
     }
+  }
+
+  function isEnglishWord(text) {
+    if (typeof text !== "string") {
+      return false;
+    }
+    const candidate = text.trim()
+      .replace(/^[^\p{L}\p{N}]+/u, "")
+      .replace(/[^\p{L}\p{N}]+$/u, "");
+    return englishWordPattern.test(candidate);
   }
 
   function startExplanationConversation(text, explanationContext) {
@@ -388,6 +425,8 @@
     pageTranslationStatus = { state: "translating", message: "正在准备整页翻译…" };
     pageTranslationCompletionAnnounced = false;
     pageTranslationPauseAutoExpanded = false;
+    pageTranslationPriorParagraphs = [];
+    pageTranslationContextUrl = location.href;
     floatingPanelAutoExpanded = true;
     clearTimeout(pageTranslationCompletionTimer);
     pageTranslationCompletionTimer = null;
@@ -459,6 +498,7 @@
     }
     pageTranslationRecords.clear();
     pageTranslationView = "translation";
+    pageTranslationPriorParagraphs = [];
     pageTranslationStatus = null;
     pageTranslationCompletionAnnounced = false;
     pageTranslationPauseAutoExpanded = false;
@@ -564,6 +604,14 @@
     closeOverlay();
     stopPageTranslation();
     syncFloatingPanelVisibility();
+  }
+
+  function handlePageShow(event) {
+    if (!active || !event.persisted) {
+      return;
+    }
+    syncFloatingPanelVisibility();
+    scheduleFloatingPanelEnsure();
   }
 
   function scanPageTranslationSubtree(root) {
@@ -689,10 +737,12 @@
   function isRenderedTranslatableNode(node, requireLetters = true) {
     const parent = node.parentElement;
     const text = node.nodeValue.trim();
+    const pre = parent.closest("pre");
     if (
       !node.isConnected ||
       !parent ||
       (requireLetters && (!text || !/\p{L}/u.test(text))) ||
+      (pre && !isProsePreElement(pre)) ||
       parent.closest(pageTranslationExcludedSelector) ||
       parent.closest(`[${overlayAttribute}]`) ||
       parent.closest('[aria-hidden="true"]') ||
@@ -731,6 +781,29 @@
     return Array.from(range.getClientRects()).some((rect) => (
       rect.width > 0 && rect.height > 0
     ));
+  }
+
+  function isProsePreElement(pre) {
+    if (pre.querySelector("code")) {
+      return false;
+    }
+    const className = typeof pre.className === "string" ? pre.className : "";
+    if (/(language-|highlight|hljs|syntaxhighlight|codehilite)/i.test(className)) {
+      return false;
+    }
+    const text = (pre.textContent || "").slice(0, 6000);
+    if (!text.trim()) {
+      return false;
+    }
+    const letters = (text.match(/\p{L}/gu) || []).length;
+    if (letters / text.length < 0.5) {
+      return false;
+    }
+    const symbols = (text.match(/[{}[\]<>=;|\\^~`$%#@*&]/gu) || []).length;
+    if (symbols / text.length > 0.02) {
+      return false;
+    }
+    return /\.\s|\n\s*\n|[。！？]/.test(text);
   }
 
   function handlePageTranslationMutations(mutations) {
@@ -791,130 +864,1008 @@
   }
 
   async function processPageTranslationQueue() {
-    if (
-      pageTranslationProcessing || !pageTranslationEnabled || pageTranslationPaused
-    ) {
+    if (pageTranslationProcessing || !pageTranslationEnabled || pageTranslationPaused) {
       return;
     }
 
     pageTranslationProcessing = true;
     const sessionId = pageTranslationSessionId;
-    let translatedCount = 0;
-    let failedCount = 0;
-    let totalCount = pageTranslationQueue.length;
-    let batchStatus = "正在请求";
-    const activeRecords = new Set();
-    const showProgress = () => {
-      totalCount = Math.max(
-        totalCount,
-        translatedCount + failedCount + activeRecords.size + pageTranslationQueue.length
-      );
-      const failedText = failedCount > 0 ? ` · 失败 ${failedCount} 段` : "";
-      showPageTranslationFeedback(
-        "translating",
-        `${batchStatus} · 已翻译 ${translatedCount}/${totalCount} 段 · 待处理 ${pageTranslationQueue.length} 段${failedText}`,
-        Array.from(activeRecords)
-      );
-    };
-
-    const processBatches = async () => {
+    try {
       while (
         pageTranslationEnabled && !pageTranslationPaused &&
         sessionId === pageTranslationSessionId
       ) {
-        const batch = takePageTranslationBatch();
-        if (batch.length === 0) {
+        const units = buildPageTranslationUnits();
+        const pendingUnits = units.filter((unit) => unit.pending);
+        if (pendingUnits.length === 0) {
           break;
         }
-        if (
-          batch.length > fullPageParagraphMaxItems ||
-          batch.reduce((total, record) => total + record.sourceText.length, 0) > fullPageParagraphMaxCharacters
-        ) {
-          failedCount += batch.length;
-          pageTranslationPaused = true;
-          for (const record of batch) {
-            if (pageTranslationRecords.get(record.node) === record) {
-              record.status = "failed";
-            }
-          }
-          reportRuntimeLog("page_text_too_long");
-          break;
-        }
-        for (const record of batch) {
-          record.status = "translating";
-          activeRecords.add(record);
-        }
-        batchStatus = "正在请求";
-        showProgress();
 
-        try {
-          const translations = await requestPageTranslationBatch(batch, sessionId, (count, status) => {
-            if (
-              !pageTranslationEnabled || sessionId !== pageTranslationSessionId
-            ) {
-              return;
-            }
-            translatedCount += count;
-            if (status) {
-              batchStatus = status;
-            }
-            for (const record of batch) {
-              if (record.status === "translated") {
-                activeRecords.delete(record);
-              } else {
-                activeRecords.add(record);
+        const documentPayload = buildPageTranslationDocument(units);
+        const unitById = new Map(units.map((unit) => [unit.id, unit]));
+        const chunks = planPageTranslationChunks(pendingUnits);
+        let batchStatus = "正在请求";
+        let activeRecords = new Set();
+        const showProgress = () => {
+          const progress = getPageTranslationParagraphProgress();
+          const remaining = Math.max(0, progress.total - progress.translated - progress.failed);
+          const failedText = progress.failed > 0 ? ` · 失败 ${progress.failed} 段` : "";
+          showPageTranslationFeedback(
+            "translating",
+            `${batchStatus} · 已翻译 ${progress.translated}/${progress.total} 段 · 待处理 ${remaining} 段${failedText}`,
+            Array.from(activeRecords)
+          );
+        };
+
+        for (const chunk of chunks) {
+          if (
+            !pageTranslationEnabled || pageTranslationPaused ||
+            sessionId !== pageTranslationSessionId
+          ) {
+            return;
+          }
+
+          activeRecords = new Set(chunk.flatMap((unit) => unit.records));
+          for (const unit of chunk) {
+            for (const record of unit.records) {
+              if (pageTranslationRecords.get(record.node) === record) {
+                record.status = "translating";
               }
             }
-            showProgress();
-          });
-          if (
-            !pageTranslationEnabled || sessionId !== pageTranslationSessionId
-          ) {
-            return;
           }
-          if (translations.length !== batch.length) {
-            throw new Error("INVALID_RESPONSE");
-          }
-        } catch (error) {
-          if (
-            !pageTranslationEnabled || sessionId !== pageTranslationSessionId
-          ) {
-            return;
-          }
-          failedCount += batch.length;
-          console.error("Failed to translate page content", error);
-          for (const record of batch) {
-            if (pageTranslationRecords.get(record.node) === record) {
-              record.status = "failed";
+          batchStatus = "正在请求";
+          showProgress();
+
+          await translatePageUnits(
+            documentPayload,
+            chunk,
+            unitById,
+            sessionId,
+            () => {
+              showProgress();
+            },
+            () => {
+              batchStatus = "正在补译";
+              showProgress();
             }
-          }
-          pageTranslationPaused = true;
-        } finally {
-          for (const record of batch) {
-            activeRecords.delete(record);
-          }
-          if (
-            pageTranslationEnabled && !pageTranslationPaused &&
-            sessionId === pageTranslationSessionId &&
-            (activeRecords.size > 0 || pageTranslationQueue.length > 0)
-          ) {
-            showProgress();
-          }
+          );
         }
-        if (pageTranslationPaused) {
+
+        activeRecords = new Set();
+        if (!hasPageTranslationPendingUnits()) {
           break;
         }
       }
-    };
-
-    try {
-      await processBatches();
+    } catch (error) {
+      if (
+        pageTranslationEnabled && sessionId === pageTranslationSessionId &&
+        error.message !== "CANCELED"
+      ) {
+        pageTranslationPaused = true;
+        markPendingPageTranslationUnitsFailed();
+        console.error("Failed to translate page content", error);
+        const errorCode = error.code || error.message;
+        const logEvent = errorCode === "PAGE_MISSING_UNITS"
+          ? "page_translation_missing"
+          : errorCode === "PAGE_CONTENT_CHANGED"
+            ? "page_translation_content_changed"
+            : ["INVALID_PAGE_RESPONSE", "PAGE_RESPONSE_INVALID"].includes(errorCode)
+              ? "page_translation_format_invalid"
+              : "page_translation_failed";
+        try {
+          sessionStorage.setItem("dailyTranslateLastPageError", JSON.stringify({
+            code: errorCode,
+            message: String(error.message || "").slice(0, 500),
+            at: new Date().toISOString()
+          }));
+        } catch {
+          // Diagnostics only.
+        }
+        reportRuntimeLog(logEvent, {
+          code: errorCode,
+          detail: String(error.details?.providerError || error.message || "").slice(0, 200)
+        });
+      }
     } finally {
       if (sessionId === pageTranslationSessionId) {
         pageTranslationProcessing = false;
         showPageTranslationIdleState();
       }
     }
+  }
+
+  function comparePageTranslationRecords(left, right) {
+    const position = left.node.compareDocumentPosition(right.node);
+    if (position & Node.DOCUMENT_POSITION_PRECEDING) {
+      return 1;
+    }
+    if (position & Node.DOCUMENT_POSITION_FOLLOWING) {
+      return -1;
+    }
+    return 0;
+  }
+
+  function getPageTranslationUnitKind(root) {
+    const tag = root?.tagName?.toLowerCase() || "";
+    if (/^h[1-6]$/.test(tag)) {
+      return "heading";
+    }
+    if (tag === "li" || tag === "dt" || tag === "dd") {
+      return "list-item";
+    }
+    if (tag === "td" || tag === "th") {
+      return "table-cell";
+    }
+    if (tag === "figcaption" || tag === "caption") {
+      return "caption";
+    }
+    return "paragraph";
+  }
+
+  function getPageTranslationRegion(root) {
+    const region = root?.closest?.(
+      "main, article, aside, nav, header, footer, [role='main'], [role='navigation'], [role='complementary'], [role='contentinfo']"
+    );
+    if (!region) {
+      return "main";
+    }
+    return (region.getAttribute("role") || region.tagName || "main").toLowerCase();
+  }
+
+  function buildPageTranslationUnits() {
+    const groups = new Map();
+    for (const [node, record] of pageTranslationRecords) {
+      if (
+        !node.isConnected ||
+        !record.paragraphRoot?.isConnected ||
+        node.nodeValue !== getPageTranslationDisplayedValue(record) ||
+        !isRenderedTranslatableNode(node, false)
+      ) {
+        continue;
+      }
+      let group = groups.get(record.paragraphRoot);
+      if (!group) {
+        group = {
+          root: record.paragraphRoot,
+          paragraphId: record.paragraphId || record.id,
+          records: []
+        };
+        groups.set(record.paragraphRoot, group);
+      }
+      group.records.push(record);
+    }
+
+    const units = [];
+    for (const group of groups.values()) {
+      group.records.sort(comparePageTranslationRecords);
+      const kind = getPageTranslationUnitKind(group.root);
+      const sourceText = group.records.map((record) => record.originalValue).join("").trim();
+      const splitThreshold = group.records.length > 1
+        ? pageTranslationMultiFragmentSplitThreshold
+        : pageTranslationSegmentThreshold;
+      if (sourceText.length <= splitThreshold) {
+        units.push(makePageTranslationWindowUnit(group, kind, group.records.map((record) => ({
+          id: `f${record.id}`,
+          text: record.sourceText,
+          record
+        })), null));
+        continue;
+      }
+
+      const pieces = [];
+      for (const record of group.records) {
+        if (record.sourceText.length > pageTranslationSegmentMax) {
+          getPageTranslationWindows(record).forEach((segment, index) => {
+            pieces.push({
+              id: `f${record.id}:${index + 1}`,
+              text: segment.text,
+              record,
+              segmentIndex: index
+            });
+          });
+        } else {
+          pieces.push({ id: `f${record.id}`, text: record.sourceText, record });
+        }
+      }
+      const windows = packPageTranslationPieces(pieces);
+      const groupUnits = windows.map((window, index) => makePageTranslationWindowUnit(
+        group,
+        kind,
+        window,
+        { index: index + 1, total: windows.length }
+      ));
+      for (let index = 1; index < groupUnits.length; index += 1) {
+        groupUnits[index].previousId = groupUnits[index - 1].id;
+      }
+      units.push(...groupUnits);
+    }
+    units.sort((left, right) => comparePageTranslationRecords(left.records[0], right.records[0]));
+    return units;
+  }
+
+  function packPageTranslationPieces(pieces) {
+    const windows = [];
+    let current = [];
+    let characters = 0;
+    for (const piece of pieces) {
+      if (current.length > 0 && characters + piece.text.length > pageTranslationSegmentMax) {
+        windows.push(current);
+        current = [];
+        characters = 0;
+      }
+      current.push(piece);
+      characters += piece.text.length;
+    }
+    if (current.length > 0) {
+      windows.push(current);
+    }
+    return windows;
+  }
+
+  function getPageTranslationPieceStatus(piece) {
+    if (piece.segmentIndex !== undefined) {
+      return piece.record.segments?.[piece.segmentIndex]?.status || "waiting";
+    }
+    return piece.record.status;
+  }
+
+  function makePageTranslationWindowUnit(group, kind, pieces, part) {
+    const records = [];
+    for (const piece of pieces) {
+      if (!records.includes(piece.record)) {
+        records.push(piece.record);
+      }
+    }
+    const statuses = pieces.map(getPageTranslationPieceStatus);
+    return {
+      id: part ? `u${group.paragraphId}:${part.index}` : `u${group.paragraphId}`,
+      paragraphId: group.paragraphId,
+      kind,
+      root: group.root,
+      records,
+      pieces,
+      fragments: pieces,
+      part,
+      sourceText: pieces.map((piece) => piece.text).join(""),
+      pending: statuses.some((status) => status === "waiting" || status === "translating"),
+      translated: statuses.every((status) => status === "translated"),
+      failed: statuses.some((status) => status === "failed")
+    };
+  }
+
+  function getPageTranslationWindowText(unit) {
+    let text = "";
+    for (const piece of unit.pieces) {
+      if (piece.segmentIndex !== undefined) {
+        const segment = piece.record.segments?.[piece.segmentIndex];
+        if (segment?.status !== "translated" || typeof segment.translation !== "string") {
+          return null;
+        }
+        text += segment.translation;
+      } else {
+        if (piece.record.status !== "translated" || typeof piece.record.translatedValue !== "string") {
+          return null;
+        }
+        text += piece.record.translatedValue;
+      }
+    }
+    return text;
+  }
+
+  function buildPageTranslationDocument(units) {
+    const title = document.title.trim().slice(0, 200);
+    const sections = [];
+    let current = null;
+    for (const unit of units) {
+      const region = getPageTranslationRegion(unit.root);
+      if (!current || (unit.kind === "heading" && current.units.length > 0)) {
+        current = {
+          id: `s${sections.length + 1}`,
+          path: [title, unit.kind === "heading" ? unit.sourceText : ""].filter(Boolean).slice(0, 8),
+          region,
+          units: []
+        };
+        sections.push(current);
+      }
+      if (unit.kind === "heading" && current.units.length === 0) {
+        current.path = [title, unit.sourceText].filter(Boolean).slice(0, 8);
+        current.region = region;
+      }
+      current.units.push(unit);
+    }
+
+    return {
+      title,
+      sections: sections.map((section) => ({
+        id: section.id,
+        path: section.path,
+        region: section.region,
+        units: section.units.map((unit) => {
+          const payload = { id: unit.id, kind: unit.kind };
+          if (unit.part) {
+            payload.part = unit.part;
+          }
+          if (unit.fragments.length === 1) {
+            payload.text = unit.fragments[0].text;
+          } else {
+            payload.fragments = unit.fragments.map((fragment) => ({
+              id: fragment.id,
+              text: fragment.text
+            }));
+          }
+          return payload;
+        })
+      }))
+    };
+  }
+
+  function planPageTranslationChunks(units) {
+    const pending = units.filter((unit) => unit.pending);
+    if (pending.length === 0) {
+      return [];
+    }
+    const nearViewport = new Set();
+    for (const unit of pending) {
+      if (isPageTranslationUnitNearViewport(unit)) {
+        nearViewport.add(unit.paragraphId);
+      }
+    }
+    const queues = [[], []];
+    for (const unit of pending) {
+      queues[nearViewport.has(unit.paragraphId) ? 0 : 1].push(unit);
+    }
+    const chunks = [];
+    for (const queue of queues) {
+      let index = 0;
+      while (index < queue.length) {
+        const budget = pageTranslationChunkRampCharacters[
+          Math.min(chunks.length, pageTranslationChunkRampCharacters.length - 1)
+        ];
+        const chunk = [];
+        let characters = 0;
+        while (index < queue.length && chunk.length < pageTranslationRequestMaxUnits) {
+          const unit = queue[index];
+          const unitCharacters = unit.fragments.reduce(
+            (total, fragment) => total + fragment.text.length,
+            0
+          );
+          if (chunk.length > 0 && characters + unitCharacters > budget) {
+            break;
+          }
+          chunk.push(unit);
+          characters += unitCharacters;
+          index += 1;
+        }
+        if (chunk.length > 0) {
+          chunks.push(chunk);
+        }
+      }
+    }
+    return chunks;
+  }
+
+  function isPageTranslationUnitNearViewport(unit) {
+    const root = unit.root;
+    if (!root?.isConnected) {
+      return false;
+    }
+    const rect = root.getBoundingClientRect();
+    return rect.bottom > -240 && rect.top < window.innerHeight + 240;
+  }
+
+  function hasPageTranslationPendingUnits() {
+    return buildPageTranslationUnits().some((unit) => unit.pending);
+  }
+
+  function getPageTranslationParagraphProgress() {
+    const groups = new Map();
+    for (const [node, record] of pageTranslationRecords) {
+      if (!node.isConnected) {
+        continue;
+      }
+      const key = record.paragraphId || record.id;
+      const entry = groups.get(key) || { total: 0, done: 0, failed: 0 };
+      entry.total += 1;
+      if (record.status === "translated") {
+        entry.done += 1;
+      } else if (record.status === "failed" || record.segmentFailures > 0) {
+        entry.failed += 1;
+      }
+      groups.set(key, entry);
+    }
+    let translated = 0;
+    let failed = 0;
+    for (const entry of groups.values()) {
+      if (entry.done === entry.total) {
+        translated += 1;
+      } else if (entry.done + entry.failed === entry.total && entry.failed > 0) {
+        failed += 1;
+      }
+    }
+    return { total: groups.size, translated, failed };
+  }
+
+  function getPageTranslationWindows(record) {
+    if (Array.isArray(record.segments) && record.segments.length > 0) {
+      return record.segments;
+    }
+    record.segments = splitPageTranslationText(record.sourceText).map((range) => ({
+      start: range.start,
+      end: range.end,
+      text: record.sourceText.slice(range.start, range.end),
+      status: "waiting",
+      translation: null
+    }));
+    return record.segments;
+  }
+
+  function splitPageTranslationText(text) {
+    const length = text.length;
+    const ranges = [];
+    const breaks = getPageTranslationBreaks(text);
+    let cursor = 0;
+    let start = 0;
+    while (length - start > pageTranslationSegmentMax) {
+      const limit = start + pageTranslationSegmentMax;
+      const minimum = start + pageTranslationSegmentTarget;
+      while (cursor < breaks.length && breaks[cursor].index <= start) {
+        cursor += 1;
+      }
+      let chosen = -1;
+      let bestWeight = -1;
+      for (let probe = cursor; probe < breaks.length && breaks[probe].index <= limit; probe += 1) {
+        const entry = breaks[probe];
+        if (entry.index > minimum && entry.weight >= bestWeight) {
+          bestWeight = entry.weight;
+          chosen = entry.index;
+        }
+      }
+      if (chosen <= minimum) {
+        chosen = limit;
+      }
+      ranges.push({ start, end: chosen });
+      start = chosen;
+    }
+    if (start < length) {
+      ranges.push({ start, end: length });
+    }
+    if (ranges.length > 1) {
+      const tail = ranges[ranges.length - 1];
+      if (tail.end - tail.start < pageTranslationSegmentTarget / 3) {
+        ranges[ranges.length - 2].end = tail.end;
+        ranges.pop();
+      }
+    }
+    return ranges;
+  }
+
+  function getPageTranslationBreaks(text) {
+    const breaks = [];
+    const length = text.length;
+    for (let index = 0; index < length; index += 1) {
+      const char = text[index];
+      if (char === "\n") {
+        let end = index + 1;
+        while (end < length && /\s/.test(text[end])) {
+          end += 1;
+        }
+        const blank = /\n[ \t\r]*\n/.test(text.slice(index, end + 1));
+        breaks.push({ index: Math.min(end, length), weight: blank ? 3 : 1 });
+        index = end - 1;
+        continue;
+      }
+      if (char === "." || char === "!" || char === "?" || char === "。" || char === "！" || char === "？") {
+        let end = index + 1;
+        while (end < length && /["'”’)\]】」』]/.test(text[end])) {
+          end += 1;
+        }
+        if (end >= length || /\s/.test(text[end])) {
+          let tail = end;
+          while (tail < length && /[ \t]/.test(text[tail])) {
+            tail += 1;
+          }
+          breaks.push({ index: Math.min(tail, length), weight: 2 });
+          index = tail - 1;
+        }
+      }
+    }
+    return breaks;
+  }
+
+  function buildSegmentedValue(record) {
+    const offset = record.originalValue.indexOf(record.sourceText);
+    const start = offset >= 0 ? offset : 0;
+    const end = start + record.sourceText.length;
+    let body = "";
+    for (const segment of record.segments || []) {
+      body += segment.status === "translated" && typeof segment.translation === "string"
+        ? segment.translation
+        : record.sourceText.slice(segment.start, segment.end);
+    }
+    return `${record.originalValue.slice(0, start)}${body}${record.originalValue.slice(end)}`;
+  }
+
+  function refreshSegmentRecordStatus(record) {
+    const segments = record.segments || [];
+    if (segments.length === 0) {
+      return;
+    }
+    record.translatedValue = buildSegmentedValue(record);
+    const done = segments.filter((segment) => segment.status === "translated").length;
+    const failed = segments.filter((segment) => segment.status === "failed").length;
+    record.segmentFailures = failed;
+    if (done === segments.length) {
+      record.status = "translated";
+    } else if (done > 0) {
+      record.status = "translating";
+    } else if (failed > 0) {
+      record.status = "failed";
+    } else {
+      record.status = "waiting";
+    }
+  }
+
+  function markPageTranslationUnitFailed(unit) {
+    for (const piece of unit.pieces) {
+      const record = piece.record;
+      if (piece.segmentIndex !== undefined) {
+        const segment = record.segments?.[piece.segmentIndex];
+        if (segment && segment.status !== "translated") {
+          segment.status = "failed";
+          refreshSegmentRecordStatus(record);
+        }
+        continue;
+      }
+      if (pageTranslationRecords.get(record.node) === record && record.status !== "translated") {
+        record.status = "failed";
+      }
+    }
+  }
+
+  const pageTranslationFatalErrorCodes = new Set([
+    "CONFIG_MISSING",
+    "INVALID_PROVIDER",
+    "INVALID_MODEL_PARAMETERS",
+    "INVALID_URL",
+    "SETTINGS_READ_FAILED"
+  ]);
+
+  function markPendingPageTranslationUnitsFailed() {
+    let failed = 0;
+    for (const unit of buildPageTranslationUnits()) {
+      if (unit.translated) {
+        continue;
+      }
+      failed += 1;
+      markPageTranslationUnitFailed(unit);
+    }
+    return failed;
+  }
+
+  async function translatePageUnits(
+    documentPayload,
+    units,
+    unitById,
+    sessionId,
+    onApplied,
+    onRetry,
+    depth = 0
+  ) {
+    let remaining = units;
+    for (let attempt = 0; attempt < 2 && remaining.length > 0; attempt += 1) {
+      if (attempt > 0 || depth > 0) {
+        onRetry();
+      }
+      try {
+        const result = await requestPageTranslationChunk(
+          documentPayload,
+          remaining,
+          unitById,
+          sessionId,
+          onApplied
+        );
+        remaining = remaining.filter((unit) => result.missing.includes(unit.id));
+      } catch (error) {
+        const errorCode = error.code || error.message;
+        if (errorCode === "CANCELED" || pageTranslationFatalErrorCodes.has(errorCode)) {
+          throw error;
+        }
+        const appliedIds = new Set(error.appliedIds || []);
+        remaining = remaining.filter((unit) => !appliedIds.has(unit.id));
+        if (remaining.length === 0) {
+          return;
+        }
+        break;
+      }
+    }
+    if (remaining.length === 0) {
+      return;
+    }
+    if (depth >= 4 || remaining.length === 1) {
+      for (const unit of remaining) {
+        markPageTranslationUnitFailed(unit);
+      }
+      return;
+    }
+    onRetry();
+    const midpoint = Math.ceil(remaining.length / 2);
+    await translatePageUnits(
+      documentPayload,
+      remaining.slice(0, midpoint),
+      unitById,
+      sessionId,
+      onApplied,
+      onRetry,
+      depth + 1
+    );
+    await translatePageUnits(
+      documentPayload,
+      remaining.slice(midpoint),
+      unitById,
+      sessionId,
+      onApplied,
+      onRetry,
+      depth + 1
+    );
+  }
+
+  function parsePageResponseItems(content) {
+    const lines = content.split("\n").filter((line) => !line.trim().startsWith("```"));
+    const normalized = lines.join("\n").trim();
+    if (!normalized) {
+      return null;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(normalized);
+    } catch {
+      return null;
+    }
+    if (Array.isArray(parsed)) {
+      return parsed;
+    }
+    if (parsed && typeof parsed === "object") {
+      for (const key of ["items", "translations", "units", "results"]) {
+        if (Array.isArray(parsed[key])) {
+          return parsed[key];
+        }
+      }
+      if (typeof parsed.id === "string") {
+        return [parsed];
+      }
+    }
+    return null;
+  }
+
+  function requestPageTranslationChunk(documentPayload, units, unitById, sessionId, onProgress) {
+    return new Promise((resolve, reject) => {
+      let port;
+      let fullContent = "";
+      let settled = false;
+      let appliedCount = 0;
+      const requestedIds = new Set(units.map((unit) => unit.id));
+      const appliedIds = new Set();
+
+      const finish = (error, result) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        pageTranslationRequests.delete(port);
+        disconnectPort(port);
+        if (error) {
+          error.appliedIds = Array.from(appliedIds);
+          error.appliedCount = appliedCount;
+          reject(error);
+        } else {
+          resolve(result);
+        }
+      };
+
+      const applyPageResponseValue = (raw) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          throw new Error("INVALID_PAGE_RESPONSE");
+        }
+        let items = null;
+        if (Array.isArray(parsed)) {
+          items = parsed;
+        } else if (parsed && typeof parsed === "object") {
+          for (const key of ["items", "translations", "units", "results"]) {
+            if (Array.isArray(parsed[key])) {
+              items = parsed[key];
+              break;
+            }
+          }
+          if (!items && typeof parsed.id === "string") {
+            items = [parsed];
+          }
+        }
+        if (!items) {
+          return;
+        }
+        for (const item of items) {
+          if (
+            !item ||
+            typeof item !== "object" ||
+            Array.isArray(item) ||
+            typeof item.id !== "string" ||
+            appliedIds.has(item.id)
+          ) {
+            continue;
+          }
+          const count = applyPageTranslationItem(item, unitById, requestedIds, appliedIds);
+          if (count > 0) {
+            appliedCount += count;
+            onProgress(count);
+          }
+        }
+      };
+
+      const extractPageJsonValues = (content) => {
+        const values = [];
+        let start = -1;
+        let depth = 0;
+        let inString = false;
+        let escape = false;
+        for (let index = 0; index < content.length; index += 1) {
+          const char = content[index];
+          if (start < 0) {
+            if (char !== "{" && char !== "[") {
+              continue;
+            }
+            start = index;
+            depth = 0;
+            inString = false;
+            escape = false;
+          }
+          if (inString) {
+            if (escape) {
+              escape = false;
+            } else if (char === "\\") {
+              escape = true;
+            } else if (char === '"') {
+              inString = false;
+            }
+          } else if (char === '"') {
+            inString = true;
+          } else if (char === "{" || char === "[") {
+            depth += 1;
+          } else if (char === "}" || char === "]") {
+            depth -= 1;
+            if (depth === 0) {
+              values.push(content.slice(start, index + 1));
+              start = -1;
+            }
+          }
+        }
+        return { values, incomplete: start >= 0 };
+      };
+
+      const applyPageContent = (content) => {
+        const { values, incomplete } = extractPageJsonValues(content);
+        for (const value of values) {
+          applyPageResponseValue(value);
+        }
+        return incomplete;
+      };
+
+      const handleDone = () => {
+        let incomplete;
+        try {
+          incomplete = applyPageContent(fullContent);
+        } catch (error) {
+          finish(error);
+          return;
+        }
+        if (incomplete) {
+          finish(new Error("INVALID_PAGE_RESPONSE"));
+          return;
+        }
+        finish(null, {
+          appliedIds: Array.from(appliedIds),
+          appliedCount,
+          missing: units.map((unit) => unit.id).filter((id) => !appliedIds.has(id))
+        });
+      };
+
+      try {
+        port = chrome.runtime.connect({ name: "translation" });
+      } catch (error) {
+        reportRuntimeLog("service_connection_error");
+        reject(error);
+        return;
+      }
+      pageTranslationRequests.set(port, () => finish(new Error("CANCELED")));
+
+      port.onMessage.addListener((message) => {
+        if (settled || sessionId !== pageTranslationSessionId) {
+          return;
+        }
+        if (message?.type === "page-chunk" && typeof message.content === "string") {
+          fullContent += message.content;
+          try {
+            applyPageContent(fullContent);
+          } catch (error) {
+            finish(error);
+          }
+        } else if (message?.type === "page-done") {
+          handleDone();
+        } else if (message?.type === "error") {
+          const error = new Error(message.error || "翻译服务请求失败");
+          error.code = message.code || "";
+          finish(error);
+        }
+      });
+
+      port.onDisconnect.addListener(() => {
+        try {
+          void chrome.runtime.lastError;
+        } catch (error) {
+          console.debug("Failed to read page translation disconnect error", error);
+        }
+        if (!settled) {
+          finish(new Error("翻译服务连接已中断"));
+        }
+      });
+
+      try {
+        const carry = {};
+        for (const unit of units) {
+          if (!unit.part || !unit.previousId) {
+            continue;
+          }
+          const previous = unitById.get(unit.previousId);
+          const previousText = previous ? getPageTranslationWindowText(previous) : null;
+          if (typeof previousText !== "string" || !previousText) {
+            continue;
+          }
+          carry[unit.id] = {
+            previousSource: previous.sourceText.slice(-400),
+            previousTranslation: previousText.slice(-400)
+          };
+        }
+        port.postMessage({
+          type: "translate-page",
+          document: documentPayload,
+          translate: units.map((unit) => unit.id),
+          ...(Object.keys(carry).length > 0 ? { carry } : {})
+        });
+      } catch (error) {
+        reportRuntimeLog("service_connection_error");
+        finish(error);
+      }
+    });
+  }
+
+  function applyPageTranslationItem(item, unitById, requestedIds, appliedIds) {
+    if (
+      !item ||
+      typeof item !== "object" ||
+      Array.isArray(item) ||
+      typeof item.id !== "string"
+    ) {
+      throw new Error("INVALID_PAGE_RESPONSE");
+    }
+    if (!requestedIds.has(item.id)) {
+      return 0;
+    }
+    if (appliedIds.has(item.id)) {
+      throw new Error("INVALID_PAGE_RESPONSE");
+    }
+    const unit = unitById.get(item.id);
+    if (!unit) {
+      throw new Error("INVALID_PAGE_RESPONSE");
+    }
+
+    const getText = (value) => {
+      if (typeof value === "string" && value.trim()) {
+        return value;
+      }
+      if (value && typeof value === "object") {
+        const text = typeof value.text === "string" ? value.text : value.translation;
+        if (typeof text === "string" && text.trim()) {
+          return text;
+        }
+      }
+      return null;
+    };
+
+    const translations = new Map();
+    if (unit.pieces.length === 1) {
+      let text = getText(item.text) || getText(item.translation);
+      if (!text && Array.isArray(item.fragments) && item.fragments.length === 1) {
+        const fragment = item.fragments[0];
+        if (!fragment || (typeof fragment.id === "string" && fragment.id !== unit.pieces[0].id)) {
+          throw new Error("INVALID_PAGE_RESPONSE");
+        }
+        text = getText(fragment);
+      }
+      if (!text && item.fragments && typeof item.fragments === "object" && !Array.isArray(item.fragments)) {
+        text = getText(item.fragments[unit.pieces[0].id]);
+      }
+      if (!text) {
+        throw new Error("INVALID_PAGE_RESPONSE");
+      }
+      translations.set(unit.pieces[0].id, text);
+    } else {
+      let values = null;
+      if (Array.isArray(item.fragments)) {
+        if (item.fragments.length !== unit.pieces.length) {
+          throw new Error("INVALID_PAGE_RESPONSE");
+        }
+        values = item.fragments.map((fragment, index) => {
+          if (
+            fragment &&
+            typeof fragment === "object" &&
+            typeof fragment.id === "string" &&
+            fragment.id !== unit.pieces[index].id
+          ) {
+            return null;
+          }
+          return getText(fragment);
+        });
+      } else if (item.fragments && typeof item.fragments === "object") {
+        values = unit.pieces.map((piece) => getText(item.fragments[piece.id]));
+      } else {
+        throw new Error("INVALID_PAGE_RESPONSE");
+      }
+      if (values.some((value) => !value)) {
+        throw new Error("INVALID_PAGE_RESPONSE");
+      }
+      for (let index = 0; index < unit.pieces.length; index += 1) {
+        translations.set(unit.pieces[index].id, values[index]);
+      }
+    }
+
+    for (const piece of unit.pieces) {
+      const record = piece.record;
+      if (
+        pageTranslationRecords.get(record.node) !== record ||
+        !record.node.isConnected ||
+        record.node.nodeValue !== getPageTranslationDisplayedValue(record)
+      ) {
+        throw new Error("PAGE_CONTENT_CHANGED");
+      }
+      if (piece.segmentIndex !== undefined) {
+        const segment = record.segments?.[piece.segmentIndex];
+        if (!segment || segment.status === "translated") {
+          throw new Error("INVALID_PAGE_RESPONSE");
+        }
+      }
+    }
+
+    const writes = [];
+    for (const piece of unit.pieces) {
+      const record = piece.record;
+      const translation = translations.get(piece.id).trim();
+      if (piece.segmentIndex !== undefined) {
+        writes.push({ piece, translation });
+        continue;
+      }
+      const start = record.originalValue.indexOf(record.sourceText);
+      const translatedValue = start >= 0
+        ? `${record.originalValue.slice(0, start)}${translation}${record.originalValue.slice(start + record.sourceText.length)}`
+        : translation;
+      writes.push({ piece, translatedValue });
+    }
+    for (const write of writes) {
+      const record = write.piece.record;
+      if (write.piece.segmentIndex !== undefined) {
+        const segment = record.segments[write.piece.segmentIndex];
+        segment.translation = write.translation;
+        segment.status = "translated";
+        refreshSegmentRecordStatus(record);
+      } else {
+        record.translatedValue = write.translatedValue;
+        record.status = "translated";
+      }
+      record.node.nodeValue = getPageTranslationDisplayedValue(record);
+    }
+    appliedIds.add(item.id);
+    return 1;
   }
 
   function takePageTranslationBatch() {
@@ -946,6 +1897,37 @@
         : position & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 0;
     });
     return batch;
+  }
+
+  function getPageTranslationPriorContext() {
+    if (location.href !== pageTranslationContextUrl) {
+      pageTranslationContextUrl = location.href;
+      pageTranslationPriorParagraphs = [];
+    }
+    const title = document.title.trim().slice(0, 200);
+    const parts = [];
+    if (title) {
+      parts.push(`Page title: ${title}`);
+    }
+    if (pageTranslationPriorParagraphs.length > 0) {
+      parts.push(`Preceding source paragraphs:\n${pageTranslationPriorParagraphs.join("\n\n")}`);
+    }
+    return parts.join("\n\n");
+  }
+
+  function rememberPageTranslationSource(batch) {
+    const source = batch.map((record) => record.originalValue).join("").trim();
+    if (!source) {
+      return;
+    }
+    pageTranslationPriorParagraphs.push(source);
+    while (pageTranslationPriorParagraphs.length > 2) {
+      pageTranslationPriorParagraphs.shift();
+    }
+    const combined = pageTranslationPriorParagraphs.join("\n\n");
+    if (combined.length > 4000) {
+      pageTranslationPriorParagraphs = [combined.slice(-4000)];
+    }
   }
 
   function requestPageTranslationBatch(batch, sessionId, onProgress) {
@@ -1075,7 +2057,8 @@
             text: record.sourceText,
             ...(record.paragraphId ? { paragraphId: record.paragraphId } : {})
           })),
-          paragraphs
+          paragraphs,
+          priorContext: getPageTranslationPriorContext()
         });
       } catch (error) {
         reportRuntimeLog("service_connection_error");
@@ -1132,32 +2115,20 @@
     if (!pageTranslationEnabled || pageTranslationProcessing || pageTranslationRequests.size > 0) {
       return;
     }
-    const translatedParagraphs = new Set();
-    const failedParagraphs = new Set();
-    for (const [node, record] of pageTranslationRecords) {
-      if (!node.isConnected) {
-        continue;
-      }
-      const paragraphId = record.paragraphId || record.id;
-      if (record.status === "translated") {
-        translatedParagraphs.add(paragraphId);
-      } else if (record.status === "failed") {
-        failedParagraphs.add(paragraphId);
-      }
-    }
+    const progress = getPageTranslationParagraphProgress();
+    const pending = Math.max(0, progress.total - progress.translated - progress.failed);
     if (pageTranslationPaused) {
-      const remainingParagraphs = new Set(pageTranslationQueue.map((record) => record.paragraphId || record.id));
       showPageTranslationFeedback(
         "error",
-        `已翻译 ${translatedParagraphs.size} 段 · 剩余 ${remainingParagraphs.size} 段 · 切换模式可重试`
+        `已翻译 ${progress.translated} 段 · 剩余 ${pending} 段 · 切换模式可重试`
       );
       return;
     }
-    const pendingChanges = pageTranslationQueue.length > 0 || pageTranslationChangedRoots.size > 0;
+    const pendingChanges = pending > 0 || pageTranslationChangedRoots.size > 0;
     const status = pendingChanges ? "等待页面更新处理" : "当前无请求 · 监听页面变化";
     showPageTranslationFeedback(
       pendingChanges ? "translating" : "completed",
-      `${status} · 已翻译 ${translatedParagraphs.size} 段${failedParagraphs.size > 0 ? ` · 失败 ${failedParagraphs.size} 段，可查看日志` : ""}`
+      `${status} · 已翻译 ${progress.translated} 段${progress.failed > 0 ? ` · 失败 ${progress.failed} 段，可查看日志` : ""}`
     );
   }
 
@@ -1168,6 +2139,9 @@
 
     if (state === "error" && pageTranslationPaused && !pageTranslationPauseAutoExpanded) {
       pageTranslationPauseAutoExpanded = true;
+      if (!floatingPanel) {
+        syncFloatingPanelVisibility();
+      }
       if (floatingPanel && !floatingPanelExpanded) {
         floatingPanelAutoExpanded = true;
         expandFloatingPanel({ focus: false, auto: true });
@@ -1204,7 +2178,7 @@
     }
 
     const host = document.createElement("div");
-    host.setAttribute(overlayAttribute, instanceId);
+    host.setAttribute(overlayAttribute, instanceKey);
     host.style.position = "fixed";
     host.style.inset = "0";
     host.style.zIndex = "2147483645";
@@ -1318,6 +2292,9 @@
   }
 
   function syncFloatingPanelVisibility() {
+    if (floatingPanel && !floatingPanel.host.isConnected) {
+      floatingPanel = null;
+    }
     const visible = translationEnabled === true &&
       (floatingPanelEnabled === true || translationMode === "page");
     if (!visible) {
@@ -1330,14 +2307,35 @@
     syncFloatingPanel();
   }
 
+  function setContentScriptMarker() {
+    try {
+      document.documentElement?.setAttribute(contentScriptMarkerAttribute, instanceKey);
+    } catch {
+      // The marker is diagnostic only.
+    }
+  }
+
+  function scheduleFloatingPanelEnsure() {
+    for (const timer of floatingPanelEnsureTimers) {
+      clearTimeout(timer);
+    }
+    floatingPanelEnsureTimers = [800, 2000, 4000].map((delay) => setTimeout(() => {
+      if (!active) {
+        return;
+      }
+      setContentScriptMarker();
+      syncFloatingPanelVisibility();
+    }, delay));
+  }
+
   function createFloatingPanel() {
     if (floatingPanel) {
       return;
     }
 
     const host = document.createElement("div");
-    host.setAttribute(overlayAttribute, instanceId);
-    host.setAttribute(floatingPanelAttribute, instanceId);
+    host.setAttribute(overlayAttribute, instanceKey);
+    host.setAttribute(floatingPanelAttribute, instanceKey);
     host.style.position = "fixed";
     host.style.inset = "0";
     host.style.zIndex = "2147483646";
@@ -2210,8 +3208,8 @@
   function showFloatingPanelToast(message, { undo } = {}) {
     removeFloatingPanelToast();
     const host = document.createElement("div");
-    host.setAttribute(overlayAttribute, instanceId);
-    host.setAttribute(floatingPanelToastAttribute, instanceId);
+    host.setAttribute(overlayAttribute, instanceKey);
+    host.setAttribute(floatingPanelToastAttribute, instanceKey);
     host.style.position = "fixed";
     host.style.left = "50%";
     host.style.bottom = "24px";
@@ -2301,7 +3299,7 @@
 
   function createOverlayHost() {
     overlayHost = document.createElement("div");
-    overlayHost.setAttribute(overlayAttribute, instanceId);
+    overlayHost.setAttribute(overlayAttribute, instanceKey);
     overlayHost.style.position = "fixed";
     overlayHost.style.zIndex = "2147483647";
     overlayHost.style.pointerEvents = "auto";
@@ -2806,6 +3804,7 @@
             --translator-divider: rgba(226, 232, 240, 0.9);
             --translator-text: #172033;
             --translator-muted: #64748b;
+            --translator-phonetic: #475569;
             --translator-accent: #2563eb;
             --translator-accent-soft: #dbeafe;
             --translator-error: #b91c1c;
@@ -2870,6 +3869,16 @@
             white-space: pre-wrap;
             overflow-wrap: anywhere;
           }
+          .translation-phonetic {
+            margin-bottom: 5px;
+            color: var(--translator-phonetic);
+            font-family: "Lucida Sans Unicode", "Segoe UI", "Noto Sans", sans-serif;
+            font-size: 13px;
+            line-height: 1.5;
+            letter-spacing: 0.01em;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+          }
           .loading-indicator {
             display: flex;
             align-items: center;
@@ -2924,6 +3933,7 @@
               --translator-divider: rgba(71, 85, 105, 0.7);
               --translator-text: #f1f5f9;
               --translator-muted: #a8b3c5;
+              --translator-phonetic: #cbd5e1;
               --translator-accent: #60a5fa;
               --translator-accent-soft: #1e3a5f;
               --translator-error: #fca5a5;
@@ -2947,6 +3957,7 @@
               <span class="loading-spinner" aria-hidden="true"></span>
               <span>正在翻译…</span>
             </div>
+            <div class="translation-phonetic" hidden></div>
             <div class="translation-content" hidden></div>
             <div class="interruption" hidden></div>
           </div>
@@ -2957,6 +3968,7 @@
       brandIcon = shadowRoot.querySelector(".brand-icon");
       translationTitle = shadowRoot.querySelector(".translation-title");
       loadingIndicator = shadowRoot.querySelector(".loading-indicator");
+      translationPhoneticElement = shadowRoot.querySelector(".translation-phonetic");
       translationText = shadowRoot.querySelector(".translation-content");
       interruptionMessage = shadowRoot.querySelector(".interruption");
     }
@@ -2976,9 +3988,22 @@
     loadingIndicator.lastElementChild.textContent = `正在${actionName}…`;
     translationText.hidden = isLoading;
     translationText.textContent = isLoading ? "" : content;
+    updateTranslationPhonetic(!isError);
     interruptionMessage.hidden = !interruption;
     interruptionMessage.textContent = interruption ? `${actionName}中断：${interruption}` : "";
     repositionOverlay();
+  }
+
+  function updateTranslationPhonetic(visible) {
+    if (!translationPhoneticElement) {
+      return;
+    }
+    const show = visible && Boolean(translationPhonetic);
+    const text = show ? translationPhonetic : "";
+    translationPhoneticElement.hidden = !show;
+    if (translationPhoneticElement.textContent !== text) {
+      translationPhoneticElement.textContent = text;
+    }
   }
 
   function showTranslationError(error) {
@@ -3048,6 +4073,7 @@
     brandIcon = null;
     translationTitle = null;
     loadingIndicator = null;
+    translationPhoneticElement = null;
     translationText = null;
     interruptionMessage = null;
     conversationMessagesElement = null;
@@ -3066,6 +4092,7 @@
       disconnectPort(port);
     }
     translationContent = "";
+    translationPhonetic = "";
   }
 
   function disconnectPort(port) {
@@ -3077,21 +4104,38 @@
   }
 
   function handleContentScriptActivate(event) {
-    if (event.detail !== instanceId) {
+    if (
+      typeof event.detail === "string" &&
+      event.detail.startsWith(instancePrefix) &&
+      event.detail !== instanceKey
+    ) {
       teardown();
     }
   }
 
   function handleOverlayMutations(mutations) {
+    let panelWasRemoved = false;
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes) {
         if (
           node.nodeType === 1 &&
           node.hasAttribute(overlayAttribute) &&
-          node.getAttribute(overlayAttribute) !== instanceId
+          node.getAttribute(overlayAttribute)?.startsWith(instancePrefix) &&
+          node.getAttribute(overlayAttribute) !== instanceKey
         ) {
           node.remove();
         }
+      }
+      for (const node of mutation.removedNodes) {
+        if (floatingPanel && node === floatingPanel.host) {
+          panelWasRemoved = true;
+        }
+      }
+    }
+    if (panelWasRemoved && active && floatingPanel) {
+      floatingPanel = null;
+      if (!document.querySelector(`[${floatingPanelAttribute}]`)) {
+        syncFloatingPanelVisibility();
       }
     }
   }
@@ -3100,7 +4144,8 @@
     for (const child of document.documentElement.children) {
       if (
         child.hasAttribute(overlayAttribute) &&
-        child.getAttribute(overlayAttribute) !== instanceId
+        child.getAttribute(overlayAttribute)?.startsWith(instancePrefix) &&
+        child.getAttribute(overlayAttribute) !== instanceKey
       ) {
         child.remove();
       }
@@ -3118,7 +4163,15 @@
     document.removeEventListener("keydown", handleKeyDown, true);
     window.removeEventListener("scroll", handleViewportChange, true);
     window.removeEventListener("resize", handleViewportChange);
+    window.removeEventListener("pageshow", handlePageShow);
     window.removeEventListener("pagehide", handlePageHide);
+    for (const timer of floatingPanelEnsureTimers) {
+      clearTimeout(timer);
+    }
+    floatingPanelEnsureTimers = [];
+    if (document.documentElement?.getAttribute(contentScriptMarkerAttribute) === instanceKey) {
+      document.documentElement.removeAttribute(contentScriptMarkerAttribute);
+    }
     staleOverlayObserver.disconnect();
     try {
       chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
@@ -3133,6 +4186,17 @@
   }
 
   function handleRuntimeMessage(message, sender, sendResponse) {
+    if (message?.type === "ping") {
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (message?.type === "ensure-panel") {
+      setContentScriptMarker();
+      syncFloatingPanelVisibility();
+      scheduleFloatingPanelEnsure();
+      sendResponse({ ok: true });
+      return false;
+    }
     if (message?.type === "get-translation-mode") {
       sendResponse({ mode: translationMode });
       return false;
@@ -3190,17 +4254,25 @@
         "floatingPanelEnabled",
         "floatingPanelOffset"
       ]);
+      if (!active) {
+        return;
+      }
       translationEnabled = settings.translationEnabled !== false;
       floatingPanelEnabled = settings.floatingPanelEnabled !== false;
       floatingPanelOffset = normalizeFloatingPanelOffset(settings.floatingPanelOffset);
       syncTranslationBehavior();
       syncFloatingPanelVisibility();
+      scheduleFloatingPanelEnsure();
     } catch (error) {
+      if (!active) {
+        return;
+      }
       translationEnabled = true;
       console.error("Failed to read translation status", error);
       reportRuntimeLog("translation_state_read_failed");
       syncTranslationBehavior();
       syncFloatingPanelVisibility();
+      scheduleFloatingPanelEnsure();
     }
   }
 
@@ -3221,9 +4293,9 @@
     return value === "page" ? value : defaultTranslationMode;
   }
 
-  function reportRuntimeLog(event) {
+  function reportRuntimeLog(event, details) {
     try {
-      chrome.runtime.sendMessage({ type: "runtime-log", event })
+      chrome.runtime.sendMessage({ type: "runtime-log", event, details })
         .catch((error) => console.error("Failed to report runtime log", error));
     } catch (error) {
       console.error("Failed to report runtime log", error);
