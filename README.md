@@ -46,7 +46,7 @@ npm run build
 
 - `服务商`：选择内置服务商，或选择“自定义服务”。内置服务商包括 DeepSeek、OpenAI、Anthropic、Google、OpenRouter、xAI、Groq、Cerebras、Mistral、NVIDIA、Together AI、Fireworks、Hugging Face、Moonshot/Kimi、MiniMax、Z.AI、Baseten 和 Vercel AI Gateway。
 - `API 类型`：仅自定义服务需要选择；支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google Generative AI 和 Mistral Conversations。
-- `Base URL`：模型服务地址。选择内置服务商时自动填入默认地址，也可以改为代理、内网网关或本地部署地址。例如 DeepSeek 使用 `https://api.deepseek.com`，OpenAI 使用 `https://api.openai.com/v1`，Anthropic 使用 `https://api.anthropic.com`，Google 使用 `https://generativelanguage.googleapis.com/v1beta`，Mistral 使用 `https://api.mistral.ai`。
+- `Base URL`：模型服务地址。选择内置服务商时自动填入默认地址，也可以改为代理、内网网关或本地部署地址。例如 DeepSeek 使用 `https://api.deepseek.com`，OpenAI 使用 `https://api.openai.com/v1`，Anthropic 使用 `https://api.anthropic.com`，Google 使用 `https://generativelanguage.googleapis.com/v1beta`，Mistral 使用 `https://api.mistral.ai`，MiniMax 国内站使用 `https://api.minimax.cn/anthropic`。
 - `Token`：API 访问令牌。
 - `Model`：可以从内置模型建议中选择，也可以手动填写服务商尚未收录的模型标识。
 - `模型参数（JSON）`：可选，支持 `temperature`、`maxTokens`、`thinking`、`effort` 和 `samplingParams`。例如 `{"temperature": 0, "maxTokens": 2048, "thinking": false, "effort": "low"}`。开启 `thinking` 后，`effort` 可设置为 `minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`；关闭思考时按服务商格式发送关闭字段，DeepSeek 系服务同时发送官方文档允许的两种写法（`"thinking": {"type": "disabled"}` 与 `"reasoning_effort": "none"`）。其它网关若不认这些字段或需要别的字段名，可用 `samplingParams` 直接指定，例如 `{"samplingParams": {"reasoning_effort": "none"}}`；`samplingParams` 里的同名键优先于插件自动发送的值。

@@ -41,7 +41,7 @@ const PROVIDER_DEFINITIONS = [
   { id: "moonshotai", name: "Moonshot AI", baseUrl: "https://api.moonshot.ai/v1", models: MOONSHOTAI_MODELS, defaultApi: "openai-completions" },
   { id: "moonshotai-cn", name: "Moonshot AI CN", baseUrl: "https://api.moonshot.cn/v1", models: MOONSHOTAI_CN_MODELS, defaultApi: "openai-completions" },
   { id: "minimax", name: "MiniMax", baseUrl: "https://api.minimax.io/anthropic", models: MINIMAX_MODELS, defaultApi: "anthropic-messages" },
-  { id: "minimax-cn", name: "MiniMax CN", baseUrl: "https://api.minimaxi.com/anthropic", models: MINIMAX_CN_MODELS, defaultApi: "anthropic-messages" },
+  { id: "minimax-cn", name: "MiniMax CN", baseUrl: "https://api.minimax.cn/anthropic", models: MINIMAX_CN_MODELS, defaultApi: "anthropic-messages" },
   { id: "zai", name: "Z.AI", baseUrl: "https://api.z.ai/api/coding/paas/v4", models: ZAI_MODELS, defaultApi: "openai-completions" },
   { id: "baseten", name: "Baseten", baseUrl: "https://inference.baseten.co/v1", models: BASETEN_MODELS, defaultApi: "openai-completions" },
   { id: "vercel-ai-gateway", name: "Vercel AI Gateway", baseUrl: "https://ai-gateway.vercel.sh", models: VERCEL_AI_GATEWAY_MODELS, defaultApi: "anthropic-messages" }
@@ -61,6 +61,29 @@ const API_IMPLEMENTATIONS = {
   "mistral-conversations": mistralConversationsApi
 };
 const providers = new Map(PROVIDER_DEFINITIONS.map((provider) => [provider.id, provider]));
+const LEGACY_MINIMAX_CN_BASE_URL = "https://api.minimaxi.com/anthropic";
+const MINIMAX_CN_BASE_URL = "https://api.minimax.cn/anthropic";
+
+export function normalizeProviderBaseUrl(providerId, baseUrl) {
+  if (providerId !== "minimax-cn" || typeof baseUrl !== "string") {
+    return baseUrl;
+  }
+  try {
+    const url = new URL(baseUrl.trim());
+    if (
+      url.protocol === "https:" &&
+      url.hostname === "api.minimaxi.com" &&
+      url.pathname.replace(/\/+$/, "") === "/anthropic" &&
+      !url.search &&
+      !url.hash
+    ) {
+      return MINIMAX_CN_BASE_URL;
+    }
+  } catch {
+    // Invalid URLs are reported by the service worker's normal validation.
+  }
+  return baseUrl;
+}
 
 export function getProviderCatalog() {
   return [
@@ -125,6 +148,7 @@ export async function streamPiTranslation({
     throw new Error("INVALID_PROVIDER");
   }
 
+  const resolvedBaseUrl = normalizeProviderBaseUrl(providerId, baseUrl);
   const catalogModel = Object.values(provider?.models || {}).find((model) => model.id === modelId);
   const resolvedApi = resolveProviderApi(providerId, modelId, apiType);
   const api = API_IMPLEMENTATIONS[resolvedApi];
@@ -132,15 +156,15 @@ export async function streamPiTranslation({
     throw new Error("INVALID_PROVIDER");
   }
   const reasoningOff = modelParameters.reasoning === "off";
-  const deepSeekEndpoint = providerId === "deepseek" || baseUrl.toLowerCase().includes("deepseek.com");
+  const deepSeekEndpoint = providerId === "deepseek" || resolvedBaseUrl.toLowerCase().includes("deepseek.com");
   const model = catalogModel
-    ? { ...catalogModel, baseUrl }
+    ? { ...catalogModel, baseUrl: resolvedBaseUrl }
     : {
         id: modelId,
         name: modelId,
         api: resolvedApi,
         provider: providerId,
-        baseUrl,
+        baseUrl: resolvedBaseUrl,
         reasoning: modelParameters.reasoning !== undefined,
         ...(reasoningOff ? { compat: { supportsDeveloperRole: false } } : {}),
         input: ["text"],
