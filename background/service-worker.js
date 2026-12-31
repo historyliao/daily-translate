@@ -1,6 +1,7 @@
 import {
   getProviderCatalog,
   getProviderModels,
+  normalizeProviderBaseUrl,
   resolveProviderApi,
   streamPiTranslation,
   validateProviderSettings
@@ -634,6 +635,7 @@ async function requestTranslation(
     }
 
     const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
+    const resolvedBaseUrl = normalizeProviderBaseUrl(providerId, normalizedBaseUrl);
     const modelParameters = getModelParameters(settings.modelParameters);
     if (!validateProviderSettings(providerId, apiType)) {
       throw new Error("INVALID_PROVIDER");
@@ -650,7 +652,7 @@ async function requestTranslation(
     }
     modelKey = `${providerId}/${model}`;
     target = {
-      host: new URL(normalizedBaseUrl).host,
+      host: new URL(resolvedBaseUrl).host,
       provider: providerId,
       apiType: resolvedApi,
       model: modelKey,
@@ -668,7 +670,7 @@ async function requestTranslation(
     const piResult = await streamPiTranslation({
       providerId,
       apiType,
-      baseUrl: normalizedBaseUrl,
+      baseUrl: resolvedBaseUrl,
       token,
       modelId: model,
       modelParameters,

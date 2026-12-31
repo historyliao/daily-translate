@@ -16,6 +16,7 @@ const defaultModelParameters = {
   thinking: false,
   effort: "low"
 };
+const legacyMinimaxCnBaseUrl = "https://api.minimaxi.com/anthropic";
 const modelParameterNames = new Set([
   "temperature",
   "maxTokens",
@@ -142,7 +143,12 @@ async function loadSettings() {
       || providers[0];
     providerInput.value = selectedProvider.id;
     apiTypeInput.value = settings.apiType || selectedProvider.defaultApi;
-    baseUrlInput.value = settings.baseUrl || selectedProvider.baseUrl;
+    const savedBaseUrl = typeof settings.baseUrl === "string" ? settings.baseUrl.trim() : "";
+    const isLegacyMinimaxCnBaseUrl = selectedProvider.id === "minimax-cn" &&
+      savedBaseUrl.replace(/\/+$/, "") === legacyMinimaxCnBaseUrl;
+    baseUrlInput.value = isLegacyMinimaxCnBaseUrl
+      ? selectedProvider.baseUrl
+      : savedBaseUrl || selectedProvider.baseUrl;
     modelInput.value = settings.model || "";
     modelParametersInput.value = settings.modelParameters && Object.keys(settings.modelParameters).length > 0
       ? JSON.stringify(settings.modelParameters, null, 2)
